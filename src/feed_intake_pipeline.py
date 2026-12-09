@@ -1,35 +1,27 @@
 #!/usr/bin/env python3
 """
-Chapter 4 Feed Traits pipeline.
+Feed intake pipeline.
+
+Feeding accuracy, nutrient errors and feed refusals/intake (thesis Chapter 4).
 
 This module converts notebook-style feed-traits calculations into a reusable,
 container-ready Python pipeline. It reads TMR Tracker feed-intake records and a
-nutrient table, computes feeding-accuracy outputs, writes CSV backup files, and
-can optionally write the outputs to PostgreSQL for Grafana/dashboard use.
+nutrient table, computes feeding-accuracy outputs and writes them as CSV files.
+Loading into PostgreSQL is done separately by load_chapter_outputs_to_postgres.py.
 
 Default container paths:
     Feed intake files:   /data/feed-intake
     Nutrient table:      /data/nutrient-table.csv
     CSV outputs:         /outputs/chapter4
-
-Expected PostgreSQL environment variables, when --write-postgres is used:
-    POSTGRES_HOST
-    POSTGRES_PORT
-    POSTGRES_DB
-    POSTGRES_USER
-    POSTGRES_PASSWORD
-    POSTGRES_SCHEMA
 """
 
 from __future__ import annotations
 
 import argparse
 import logging
-import os
 import re
 from pathlib import Path
 from typing import Any, Dict, Iterable, Mapping, Optional
-from urllib.parse import quote_plus
 
 import numpy as np
 import pandas as pd
@@ -40,14 +32,18 @@ DEFAULT_FEED_INTAKE_PATH = Path("/data/feed-intake")
 DEFAULT_NUTRIENT_TABLE_PATH = Path("/data/nutrient-table.csv")
 DEFAULT_OUTPUT_DIR = Path("/outputs/chapter4")
 
-POSTGRES_TABLE_NAMES: Dict[str, str] = {
-    "filtered_feed_intake": "chapter4_filtered_feed_intake",
-    "dry_weight_participation": "chapter4_dry_weight_participation",
-    "weight_difference_ing": "chapter4_weight_difference_ing",
-    "error_by_weight": "chapter4_error_by_weight",
-    "nutrient_delivery_by_ingredient": "chapter4_nutrient_delivery_by_ingredient",
-    "nutrient_error_by_formula": "chapter4_nutrient_error_by_formula",
-}
+# ---------------------------------------------------------------------------
+# Feed refusals (weighbacks): NOT YET CONFIGURED.
+# TODO(next maintainer): fill in both values below, or pass them at run time
+# with --refusals-path / --refusals-column (CH4_REFUSALS_PATH /
+# CH4_REFUSALS_COLUMN in run_all.py). See docs/status.md, "Adding feed refusals".
+#   DEFAULT_REFUSALS_PATH:   file or folder with the refusals records, e.g. Path("/data/refusals")
+#   DEFAULT_REFUSALS_COLUMN: exact header of the refused dry-weight column, e.g. "Dry Refusal Weight"
+# While the path is blank, the pipeline runs as before and leaves intake empty.
+# Refusals are assumed to be dry matter, one value per feeding date, recipe and pen.
+# ---------------------------------------------------------------------------
+DEFAULT_REFUSALS_PATH: Optional[Path] = None
+DEFAULT_REFUSALS_COLUMN: Optional[str] = None
 
 # Ordered phrase rules are applied before the generic first-three-character rule.
 # Keep this mapping small and transparent; add farm-specific changes through
@@ -250,11 +246,14 @@ def safe_percent(numerator: pd.Series | np.ndarray, denominator: pd.Series | np.
     """Compute numerator / denominator * 100 with NaN when denominator is zero/missing."""
     numerator_array = np.asarray(numerator, dtype="float64")
     denominator_array = np.asarray(denominator, dtype="float64")
-    return np.where(
-        np.isfinite(denominator_array) & (denominator_array != 0),
-        numerator_array / denominator_array * 100.0,
-        np.nan,
-    )
+    # np.where evaluates the division everywhere; the bad cells are replaced by NaN
+    # below, so the "invalid value encountered in divide" warning is only noise.
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return np.where(
+            np.isfinite(denominator_array) & (denominator_array != 0),
+            numerator_array / denominator_array * 100.0,
+            np.nan,
+        )
 
 
 def find_column(
@@ -414,14 +413,16 @@ def standardize_ingredient_code(value: Any, extra_mapping: Optional[Mapping[str,
     if compact in DEFAULT_CODE_ALIASES:
         return DEFAULT_CODE_ALIASES[compact]
 
-    first_three = compact[:3]
-    if first_three in DEFAULT_CODE_ALIASES:
-        return DEFAULT_CODE_ALIASES[first_three]
-
+    # Phrase rules must run before the first-three-character rule; otherwise
+    # "SOYBEAN MEAL" would become SOY (soy hulls) instead of SBM.
     for phrase, code in DEFAULT_INGREDIENT_CODE_RULES:
         phrase_compact = re.sub(r"[^A-Z0-9]", "", phrase)
         if phrase in text_upper or phrase_compact in compact:
             return code
+
+    first_three = compact[:3]
+    if first_three in DEFAULT_CODE_ALIASES:
+        return DEFAULT_CODE_ALIASES[first_three]
 
     return first_three if first_three else None
 
@@ -619,6 +620,109 @@ def calculate_error_by_weight(
     return df.sort_values(group_cols).reset_index(drop=True)
 
 
+def load_refusals_data(
+    refusals_path: str | Path,
+    refusals_column: Optional[str],
+    *,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+) -> pd.DataFrame:
+    """
+    Load feed refusals and total them per feeding date, recipe and pen.
+
+    The date, recipe and pen columns are found with the same name candidates as
+    the feed-intake files. The refusals weight column has no default and must be
+    given explicitly, because its real header is not known yet.
+    """
+    if not refusals_column:
+        raise ValueError(
+            "A refusals path was given but no refusals column name. Set DEFAULT_REFUSALS_COLUMN "
+            "or pass --refusals-column (CH4_REFUSALS_COLUMN)."
+        )
+
+    files = collect_input_files(Path(refusals_path))
+    raw = pd.concat([read_table_file(file) for file in files], ignore_index=True)
+
+    date_col = find_column(raw, FEED_COLUMN_CANDIDATES["feeding_date"], description="refusals feeding date")
+    recipe_col = find_column(raw, FEED_COLUMN_CANDIDATES["recipe_display_name"], description="refusals recipe name")
+    pen_col = find_column(raw, FEED_COLUMN_CANDIDATES["pen_name"], description="refusals pen name")
+    weight_col = find_column(raw, (refusals_column,), description=f"refusals column '{refusals_column}'")
+    LOGGER.info(
+        "Refusals column mapping: date=%s, recipe=%s, pen=%s, refusals=%s",
+        date_col,
+        recipe_col,
+        pen_col,
+        weight_col,
+    )
+
+    df = pd.DataFrame(
+        {
+            "feeding_date": clean_date(raw[date_col]),
+            "recipe_display_name": raw[recipe_col].map(clean_text),
+            "pen_name": raw[pen_col].map(clean_text),
+            "refusals": clean_numeric(raw[weight_col]),
+        }
+    )
+
+    before = len(df)
+    df = df.dropna(subset=["feeding_date", "recipe_display_name", "refusals"]).copy()
+    LOGGER.info("Dropped %s refusals rows missing date, recipe or refusals.", before - len(df))
+
+    if start_date is not None:
+        df = df[df["feeding_date"] >= pd.to_datetime(start_date).date()].copy()
+    if end_date is not None:
+        df = df[df["feeding_date"] <= pd.to_datetime(end_date).date()].copy()
+
+    df = (
+        df.groupby(["feeding_date", "recipe_display_name", "pen_name"], dropna=False)["refusals"]
+        .sum()
+        .reset_index()
+    )
+    LOGGER.info("Loaded refusals for %s date/recipe/pen group(s).", len(df))
+    return df
+
+
+def add_intake(
+    error_by_weight: pd.DataFrame,
+    refusals: Optional[pd.DataFrame],
+    *,
+    group_by_pen: bool = False,
+) -> pd.DataFrame:
+    """
+    Add refusals and intake to the formula-level table:
+        intake = dry_actual_weight_sum - refusals
+
+    Refusals come per pen; without --group-by-pen they are summed across pens to
+    match the formula totals. Formulas with no refusals record get blank intake
+    (not filled with zero), following the pipeline's no-filling rule.
+    """
+    df = error_by_weight.copy()
+    if refusals is None:
+        df["refusals"] = np.nan
+        df["intake"] = np.nan
+        return df
+
+    group_cols = get_formula_group_columns(group_by_pen=group_by_pen, has_pen="pen_name" in df.columns)
+    refusals_by_formula = refusals.groupby(group_cols, dropna=False)["refusals"].sum().reset_index()
+
+    df = df.merge(refusals_by_formula, on=group_cols, how="left", indicator=True)
+    unmatched_formulas = int((df["_merge"] == "left_only").sum())
+    if unmatched_formulas:
+        LOGGER.warning("%s formula/day group(s) have no refusals record; their intake is blank.", unmatched_formulas)
+    df = df.drop(columns="_merge")
+
+    unmatched_refusals = refusals_by_formula.merge(error_by_weight[group_cols], on=group_cols, how="left", indicator=True)
+    orphan_count = int((unmatched_refusals["_merge"] == "left_only").sum())
+    if orphan_count:
+        LOGGER.warning(
+            "%s refusals group(s) match no feed-intake formula (check recipe/pen spelling and dates).",
+            orphan_count,
+        )
+
+    df["intake"] = df["dry_actual_weight_sum"] - df["refusals"]
+    return df
+
+
 def prepare_nutrient_table(
     nutrient_table_path: str | Path,
     *,
@@ -793,6 +897,13 @@ def calculate_nutrient_error_by_formula(
     nutrient concentration (% DM), not on the absolute nutrient totals:
         ((actual_nutrient / actual_total_dm) - (call_nutrient / call_total_dm))
         / (call_nutrient / call_total_dm) * 100
+
+    The denominators are the full batch dry-matter weights, including ingredients
+    that have no row in the nutrient table. Those ingredients add weight but no
+    nutrients, so the % DM values are lowered. The math is left as-is;
+    missing_nutrient_dm_pct reports the share of the batch's actual dry matter
+    that has no nutrient data, and a warning lists every formula/day where it is
+    above 0.
     """
     group_cols = get_formula_group_columns(group_by_pen=group_by_pen, has_pen="pen_name" in nutrient_delivery.columns)
     nutrient_cols = [
@@ -815,6 +926,32 @@ def calculate_nutrient_error_by_formula(
         how="left",
     )
 
+    # Share of batch dry matter from ingredients with no nutrient data at all.
+    no_nutrients = nutrient_delivery[["protein_pct", "andfom_pct", "starch_pct"]].isna().all(axis=1)
+    missing_dm = (
+        nutrient_delivery.assign(_missing_dm=nutrient_delivery["dry_actual_weight"].where(no_nutrients, 0.0))
+        .groupby(group_cols, dropna=False)["_missing_dm"]
+        .sum()
+        .rename("missing_nutrient_dm")
+        .reset_index()
+    )
+    formula = formula.merge(missing_dm, on=group_cols, how="left")
+    formula["missing_nutrient_dm_pct"] = safe_percent(
+        formula["missing_nutrient_dm"], formula["dry_actual_weight_sum"]
+    )
+    flagged = formula[formula["missing_nutrient_dm_pct"] > 0]
+    if not flagged.empty:
+        pairs = [
+            " / ".join(str(row[col]) for col in group_cols) + f" ({row['missing_nutrient_dm_pct']:.1f}%)"
+            for _, row in flagged.iterrows()
+        ]
+        LOGGER.warning(
+            "%s formula/day group(s) include dry matter with no nutrient data; their nutrient %% DM "
+            "is understated (see missing_nutrient_dm_pct): %s",
+            len(pairs),
+            "; ".join(pairs),
+        )
+
     for nutrient_name in ("protein", "andfom", "starch"):
         formula[f"call_{nutrient_name}_pct_dm"] = safe_percent(
             formula[f"call_{nutrient_name}"], formula["dry_call_weight_sum"]
@@ -830,6 +967,7 @@ def calculate_nutrient_error_by_formula(
     ordered_cols = group_cols + [
         "dry_call_weight_sum",
         "dry_actual_weight_sum",
+        "missing_nutrient_dm_pct",
         "call_protein",
         "actual_protein",
         "call_protein_pct_dm",
@@ -859,88 +997,21 @@ def write_csv_outputs(tables: Mapping[str, pd.DataFrame], output_dir: str | Path
         LOGGER.info("Wrote %s rows to %s", len(table), csv_path)
 
 
-def build_postgres_engine_from_env():
-    """Build a SQLAlchemy engine from POSTGRES_* environment variables."""
-    from sqlalchemy import create_engine
-
-    required = [
-        "POSTGRES_HOST",
-        "POSTGRES_PORT",
-        "POSTGRES_DB",
-        "POSTGRES_USER",
-        "POSTGRES_PASSWORD",
-    ]
-    missing = [name for name in required if not os.getenv(name)]
-    if missing:
-        raise EnvironmentError(
-            "Missing PostgreSQL environment variable(s): " + ", ".join(missing)
-        )
-
-    user = quote_plus(os.environ["POSTGRES_USER"])
-    password = quote_plus(os.environ["POSTGRES_PASSWORD"])
-    host = os.environ["POSTGRES_HOST"]
-    port = os.environ["POSTGRES_PORT"]
-    database = os.environ["POSTGRES_DB"]
-    url = f"postgresql+psycopg2://{user}:{password}@{host}:{port}/{database}"
-    return create_engine(url, pool_pre_ping=True)
-
-
-def write_tables_to_postgres(
-    tables: Mapping[str, pd.DataFrame],
-    *,
-    table_names: Mapping[str, str] = POSTGRES_TABLE_NAMES,
-    if_exists: str = "replace",
-    schema: Optional[str] = None,
-    chunksize: int = 10000,
-) -> None:
-    """Write output tables to PostgreSQL using pandas.to_sql()."""
-    from sqlalchemy import text
-
-    if if_exists not in {"fail", "replace", "append"}:
-        raise ValueError("if_exists must be one of: fail, replace, append")
-
-    engine = build_postgres_engine_from_env()
-    schema_name = schema if schema is not None else os.getenv("POSTGRES_SCHEMA")
-
-    with engine.begin() as connection:
-        if schema_name:
-            connection.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{schema_name}"'))
-
-    for key, table in tables.items():
-        sql_table_name = table_names.get(key, key)
-        LOGGER.info(
-            "Writing %s rows to PostgreSQL table %s%s",
-            len(table),
-            f"{schema_name}." if schema_name else "",
-            sql_table_name,
-        )
-        table.to_sql(
-            sql_table_name,
-            con=engine,
-            schema=schema_name,
-            if_exists=if_exists,
-            index=False,
-            method="multi",
-            chunksize=chunksize,
-        )
-
-
 def run_pipeline(
     feed_intake_path: str | Path = DEFAULT_FEED_INTAKE_PATH,
     nutrient_table_path: str | Path = DEFAULT_NUTRIENT_TABLE_PATH,
     output_dir: str | Path = DEFAULT_OUTPUT_DIR,
     *,
     ingredient_map_path: Optional[str | Path] = None,
+    refusals_path: Optional[str | Path] = DEFAULT_REFUSALS_PATH,
+    refusals_column: Optional[str] = DEFAULT_REFUSALS_COLUMN,
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
     group_by_pen: bool = False,
     write_csv: bool = True,
-    write_postgres: bool = False,
-    postgres_if_exists: str = "replace",
-    postgres_schema: Optional[str] = None,
 ) -> dict[str, pd.DataFrame]:
     """
-    Run the complete Chapter 4 Feed Traits pipeline.
+    Run the complete feed intake pipeline.
 
     Returns a dictionary of pandas DataFrames keyed by output name.
     """
@@ -961,6 +1032,19 @@ def run_pipeline(
     dry_weight_participation = calculate_dry_weight_participation(filtered_feed)
     weight_difference_ing = calculate_weight_difference_ing(filtered_feed)
     error_by_weight = calculate_error_by_weight(filtered_feed, group_by_pen=group_by_pen)
+
+    refusals = None
+    if refusals_path:
+        refusals = load_refusals_data(
+            refusals_path,
+            refusals_column,
+            start_date=start_date,
+            end_date=end_date,
+        )
+    else:
+        LOGGER.warning("No refusals path configured; intake will be blank. See docs/status.md.")
+    error_by_weight = add_intake(error_by_weight, refusals, group_by_pen=group_by_pen)
+
     nutrient_delivery_by_ingredient = calculate_nutrient_delivery_by_ingredient(
         filtered_feed,
         nutrient_table,
@@ -983,19 +1067,12 @@ def run_pipeline(
     if write_csv:
         write_csv_outputs(tables, output_dir)
 
-    if write_postgres:
-        write_tables_to_postgres(
-            tables,
-            if_exists=postgres_if_exists,
-            schema=postgres_schema,
-        )
-
     return tables
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Run the Chapter 4 Feed Traits container pipeline."
+        description="Feed intake pipeline: feeding accuracy, nutrient errors and refusals/intake (thesis Chapter 4)."
     )
     parser.add_argument(
         "--feed-intake-dir",
@@ -1023,6 +1100,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional CSV/Excel/Parquet mapping file from raw ingredient names to ingredient codes.",
     )
+    parser.add_argument(
+        "--refusals-path",
+        type=Path,
+        default=DEFAULT_REFUSALS_PATH,
+        help="File or folder with feed refusals (dry matter, per date/recipe/pen). If omitted, intake is left blank.",
+    )
+    parser.add_argument(
+        "--refusals-column",
+        default=DEFAULT_REFUSALS_COLUMN,
+        help="Header of the refused dry-weight column in the refusals file. Required with --refusals-path.",
+    )
     parser.add_argument("--start-date", default=None, help="Optional inclusive start date, YYYY-MM-DD.")
     parser.add_argument("--end-date", default=None, help="Optional inclusive end date, YYYY-MM-DD.")
     parser.add_argument(
@@ -1034,22 +1122,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--no-csv",
         action="store_true",
         help="Do not write CSV backup outputs.",
-    )
-    parser.add_argument(
-        "--write-postgres",
-        action="store_true",
-        help="Write all output tables to PostgreSQL using POSTGRES_* environment variables.",
-    )
-    parser.add_argument(
-        "--postgres-if-exists",
-        choices=["fail", "replace", "append"],
-        default="replace",
-        help="Behavior when PostgreSQL tables already exist. Default: replace.",
-    )
-    parser.add_argument(
-        "--postgres-schema",
-        default=None,
-        help="Optional PostgreSQL schema override. If omitted, POSTGRES_SCHEMA is used.",
     )
     parser.add_argument(
         "--log-level",
@@ -1074,13 +1146,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         nutrient_table_path=args.nutrient_table,
         output_dir=args.output_dir,
         ingredient_map_path=args.ingredient_map,
+        refusals_path=args.refusals_path,
+        refusals_column=args.refusals_column,
         start_date=args.start_date,
         end_date=args.end_date,
         group_by_pen=args.group_by_pen,
         write_csv=not args.no_csv,
-        write_postgres=args.write_postgres,
-        postgres_if_exists=args.postgres_if_exists,
-        postgres_schema=args.postgres_schema,
     )
     return 0
 

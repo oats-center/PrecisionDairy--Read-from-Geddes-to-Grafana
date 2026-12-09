@@ -1,0 +1,56 @@
+# Local test stack: PostgreSQL + processing pipeline + Grafana, on synthetic data.
+#
+#   cp dairy.env.example dairy.env                    # then edit the passwords
+#   make sample-data                                  # synthetic input files
+#   make up                                           # = podman compose --env-file dairy.env up --build
+#   open http://localhost:3000                        # Grafana (admin login from dairy.env)
+#
+# Input files are mounted from ${DATA_DIR:-./sample_data}. To use real data, set
+# DATA_DIR=... in dairy.env (same folder layout as sample_data). `make up` passes
+# dairy.env with --env-file so compose can read DATA_DIR.
+# On Geddes the same three services are defined as Kubernetes objects in deploy/.
+
+services:
+  postgres:
+    image: docker.io/library/postgres:16
+    env_file: dairy.env
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro,Z
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      retries: 20
+
+  pipeline:
+    build: .
+    image: precision-dairy-pipeline:dev
+    env_file: dairy.env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ${DATA_DIR:-./sample_data}/afi:/data/afi:ro,Z
+      - ${DATA_DIR:-./sample_data}/allWeights.csv:/data/allWeights.csv:ro,Z
+      - ${DATA_DIR:-./sample_data}/feed-intake:/data/feed-intake:ro,Z
+      - ${DATA_DIR:-./sample_data}/nutrient-table.csv:/data/nutrient-table.csv:ro,Z
+      - outputs:/outputs
+    restart: "no"
+
+  grafana:
+    image: docker.io/grafana/grafana:11.6.0
+    env_file: dairy.env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "3000:3000"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro,Z
+      - ./grafana/dashboards:/etc/grafana/dashboards:ro,Z
+
+volumes:
+  pgdata:
+  outputs:
+  grafana-data:

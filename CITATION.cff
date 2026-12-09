@@ -1,0 +1,28 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite the paper below."
+title: "Precision Dairy Dashboards: container-based data integration pipeline"
+type: software
+license: MIT
+repository-code: "https://github.com/oats-center/PrecisionDairy--Read-from-Geddes-to-Grafana"
+authors:
+  - family-names: Gerena-Godoy
+    given-names: Sofia
+    affiliation: Purdue University
+preferred-citation:
+  type: conference-paper
+  title: "Container-Based Data Integration for Centralized Visualization"
+  authors:
+    - family-names: Gerena-Godoy
+      given-names: Sofia
+    - family-names: Buckmaster
+      given-names: D. R.
+    - family-names: Boerman
+      given-names: J. P.
+    - family-names: Kalbaugh
+      given-names: K.
+  year: 2026
+  publisher:
+    name: ASABE
+  number: "2601200"
+  notes: "ASABE Paper No. 2601200"
+  doi: "10.13031/aim.202601200"

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """
-Chapter 3 Herd Characteristics Pipeline
-=======================================
+Milk yield pipeline
+===================
+
+Milk yield, days in milk (DIM) and body weight (thesis Chapter 3).
 
 This single script consolidates the current Chapter 3 notebook logic into a reusable
 pipeline. It reads Afimilk daily parquet files and an optional PCDart/body-weight CSV,
@@ -18,12 +20,12 @@ The statistical calculations follow Chapter 3:
 - daily group summaries of milk yield and DIM;
 - 80% t-confidence intervals around mean milk yield;
 - monthly cow-level yield summarized to group-level monthly yield;
-- monthly group-level body-weight summaries without confidence intervals;
+- monthly group-level body-weight summaries with t-confidence intervals (n >= 2);
 - per-cow daily milk-yield confidence intervals.
 
 Example
 -------
-python chapter3_herd_pipeline.py \
+python milk_yield_pipeline.py \
     --afi-dir /depot/agpasde/data/Reference/purdue/asrec/dairy/afimilk-daily \
     --weights-csv allWeights.csv \
     --output-dir chapter3_outputs \
@@ -46,8 +48,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import re
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Optional
@@ -55,6 +57,8 @@ from typing import Iterable, Optional
 import numpy as np
 import pandas as pd
 from scipy import stats
+
+LOGGER = logging.getLogger(__name__)
 
 
 # -----------------------------------------------------------------------------
@@ -120,6 +124,12 @@ class PipelineOutputs:
 # -----------------------------------------------------------------------------
 # Utility functions
 # -----------------------------------------------------------------------------
+
+def mode_or_na(x: pd.Series):
+    """Most frequent non-missing value (the first one on a tie), or NA if there is none."""
+    mode = x.mode(dropna=True)
+    return mode.iloc[0] if not mode.empty else pd.NA
+
 
 def snake_case_columns(columns: Iterable[object]) -> list[str]:
     """Convert column labels to snake_case while keeping them readable."""
@@ -446,7 +456,7 @@ def load_weights_csv(
         .agg(
             weight=("weight", "mean"),
             weight_date=("weight_date", "max"),
-            weight_group=("weight_group", lambda x: x.mode(dropna=True).iloc[0] if not x.mode(dropna=True).empty else pd.NA),
+            weight_group=("weight_group", mode_or_na),
         )
         .copy()
     )
@@ -460,10 +470,6 @@ def load_weights_csv(
 def cow_month_group_from_afi(afi: pd.DataFrame) -> pd.DataFrame:
     """One row per cow-month with the most frequent Afimilk group and average DIM."""
     require_columns(afi, ["animal_id", "year", "month_num", "group", "dim"], "afi")
-
-    def mode_or_na(x: pd.Series):
-        mode = x.mode(dropna=True)
-        return mode.iloc[0] if not mode.empty else pd.NA
 
     out = (
         afi.groupby(["animal_id", "year", "month_num"], as_index=False)
@@ -678,8 +684,11 @@ def summarize_yield_group_month(animal_month_yield: pd.DataFrame, confidence_lev
     ]
 
 
-def summarize_weight_group(cow_month_weight: pd.DataFrame) -> pd.DataFrame:
-    """Create Table 3.5: monthly group-level body-weight summaries."""
+def summarize_weight_group(cow_month_weight: pd.DataFrame, confidence_level: float = 0.80) -> pd.DataFrame:
+    """Create Table 3.5: monthly group-level body-weight summaries with a t-confidence interval.
+
+    Same rule as milk yield: the interval is only computed when at least 2 animals are present.
+    """
     require_columns(cow_month_weight, ["animal_id", "year", "month_num", "month", "group", "weight"], "cow_month_weight")
     base = cow_month_weight.dropna(subset=["group", "weight"]).copy()
     # Ensure one record per cow-year-month-group-weight to avoid daily duplication.
@@ -694,6 +703,13 @@ def summarize_weight_group(cow_month_weight: pd.DataFrame) -> pd.DataFrame:
         .copy()
     )
     grouped["se"] = grouped["weight_std"] / np.sqrt(grouped["n_animals"])
+    grouped = add_t_confidence_interval(
+        grouped,
+        mean_col="avg_weight",
+        se_col="se",
+        n_col="n_animals",
+        confidence_level=confidence_level,
+    )
     grouped = grouped.sort_values(["year", "month_num", "group"]).reset_index(drop=True)
     out = grouped.rename(
         columns={
@@ -705,9 +721,26 @@ def summarize_weight_group(cow_month_weight: pd.DataFrame) -> pd.DataFrame:
             "avg_weight": "Avg Weight",
             "weight_std": "Weight STD",
             "se": "SE",
+            "t_value": "T Value",
+            "ci_lower": "CI Lower",
+            "ci_upper": "CI Upper",
         }
     )
-    return out[["Year", "Month Num", "Month", "Group", "N Animals", "Avg Weight", "Weight STD", "SE"]]
+    return out[
+        [
+            "Year",
+            "Month Num",
+            "Month",
+            "Group",
+            "N Animals",
+            "Avg Weight",
+            "Weight STD",
+            "SE",
+            "T Value",
+            "CI Lower",
+            "CI Upper",
+        ]
+    ]
 
 
 def summarize_per_cow_daily_yield(afi: pd.DataFrame, confidence_level: float = 0.80) -> pd.DataFrame:
@@ -720,14 +753,10 @@ def summarize_per_cow_daily_yield(afi: pd.DataFrame, confidence_level: float = 0
         .agg(
             daily_yield=("daily_yield", "mean"),
             dim=("dim", "mean"),
-            group=("group", lambda x: x.mode(dropna=True).iloc[0] if not x.mode(dropna=True).empty else pd.NA),
+            group=("group", mode_or_na),
         )
         .copy()
     )
-
-    def mode_or_na(x: pd.Series):
-        mode = x.mode(dropna=True)
-        return mode.iloc[0] if not mode.empty else pd.NA
 
     out = (
         daily.groupby("animal_id", as_index=False)
@@ -790,209 +819,9 @@ def summarize_per_cow_daily_yield(afi: pd.DataFrame, confidence_level: float = 0
 # -----------------------------------------------------------------------------
 
 def run_pipeline(
-    afi_dir: Path("# -----------------------------------------------------------------------------
-# Orchestration
-# -----------------------------------------------------------------------------
-
-def run_pipeline(
-    afi_dir: Path = Path("/data/afimilk-daily"),
+    afi_dir: Path = Path("/data/afi"),
     output_dir: Path = Path("/outputs/chapter3"),
     weights_csv: Optional[Path] = Path("/data/allWeights.csv"),
-    start_date: Optional[str] = "2024-05-01",
-    confidence_level: float = 0.80,
-    weight_year: Optional[int] = None,
-    recursive: bool = False,
-    write_parquet: bool = False,
-) -> PipelineOutputs:
-    """Run the complete Chapter 3 pipeline and write CSV outputs."""
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    raw_afi = read_afi_parquet_files(afi_dir, recursive=recursive)
-    afi = standardize_afi_daily(raw_afi, start_date=start_date)
-
-    if afi.empty:
-        raise ValueError("No Afimilk rows remain after cleaning/filtering. Check --start-date and source files.")
-
-    # Table 3.1
-    table_3_1 = make_yield_and_dim_table(afi)
-    path_3_1 = output_dir / "table_3_1_yield_and_dim.csv"
-    write_csv(table_3_1, path_3_1)
-    maybe_write_parquet(table_3_1, path_3_1, write_parquet)
-
-    # Table 3.3
-    table_3_3 = summarize_yield_group_day(afi, confidence_level=confidence_level)
-    path_3_3 = output_dir / "table_3_3_yield_group_day.csv"
-    write_csv(table_3_3, path_3_3)
-    maybe_write_parquet(table_3_3, path_3_3, write_parquet)
-
-    # Animal-month intermediate and Table 3.4
-    animal_month_yield = summarize_animal_month_yield(afi)
-    path_animal_month = output_dir / "animal_month_yield.csv"
-    write_csv(animal_month_yield, path_animal_month)
-    maybe_write_parquet(animal_month_yield, path_animal_month, write_parquet)
-
-    table_3_4 = summarize_yield_group_month(animal_month_yield, confidence_level=confidence_level)
-    path_3_4 = output_dir / "table_3_4_yield_group_month.csv"
-    write_csv(table_3_4, path_3_4)
-    maybe_write_parquet(table_3_4, path_3_4, write_parquet)
-
-    # Per-cow summary
-    per_cow = summarize_per_cow_daily_yield(afi, confidence_level=confidence_level)
-    path_per_cow = output_dir / "per_cow_daily_yield_summary.csv"
-    write_csv(per_cow, path_per_cow)
-    maybe_write_parquet(per_cow, path_per_cow, write_parquet)
-
-    path_3_2: Optional[Path] = None
-    path_3_5: Optional[Path] = None
-    path_cow_month_weight: Optional[Path] = None
-    weights_summary: dict[str, object] = {"weights_csv_used": False}
-
-    if weights_csv is not None:
-        weights = load_weights_csv(
-            weights_csv,
-            afi_years=afi["year"].dropna().unique(),
-            weight_year=weight_year,
-        )
-        dim_weights_daily, cow_month_weight = merge_dim_weights(afi, weights)
-
-        table_3_2 = make_dim_weights_merged_table(dim_weights_daily)
-        path_3_2 = output_dir / "table_3_2_dim_weights_merged.csv"
-        write_csv(table_3_2, path_3_2)
-        maybe_write_parquet(table_3_2, path_3_2, write_parquet)
-
-        cow_month_weight_out = cow_month_weight.rename(
-            columns={
-                "animal_id": "Farm Animal ID",
-                "year": "Year",
-                "month_num": "Month Num",
-                "month": "Month",
-                "group": "Group",
-                "avg_dim": "Avg DIM",
-                "weight": "Weight",
-                "weight_date": "Weight Date",
-                "n_afi_days": "N AFI Days",
-                "first_day": "First AFI Day",
-                "last_day": "Last AFI Day",
-            }
-        )
-        path_cow_month_weight = output_dir / "cow_month_weight.csv"
-        write_csv(cow_month_weight_out, path_cow_month_weight)
-        maybe_write_parquet(cow_month_weight_out, path_cow_month_weight, write_parquet)
-
-        table_3_5 = summarize_weight_group(cow_month_weight)
-        path_3_5 = output_dir / "table_3_5_weight_group.csv"
-        write_csv(table_3_5, path_3_5)
-        maybe_write_parquet(table_3_5, path_3_5, write_parquet)
-
-        weights_summary = {
-            "weights_csv_used": True,
-            "weights_csv": str(weights_csv),
-            "weight_rows_after_cleaning": int(len(weights)),
-            "dim_weight_daily_rows": int(len(dim_weights_daily)),
-            "cow_month_weight_rows": int(len(cow_month_weight)),
-            "weight_group_rows": int(len(table_3_5)),
-        }
-
-    run_summary = {
-        "afi_dir": str(afi_dir),
-        "output_dir": str(output_dir),
-        "start_date": start_date,
-        "confidence_level": confidence_level,
-        "raw_afi_rows": int(len(raw_afi)),
-        "clean_afi_rows": int(len(afi)),
-        "afi_start_day": str(afi["day"].min().date()),
-        "afi_end_day": str(afi["day"].max().date()),
-        "unique_animals": int(afi["animal_id"].nunique()),
-        "unique_groups": [int(x) for x in sorted(afi["group"].dropna().unique())],
-        "yield_and_dim_rows": int(len(table_3_1)),
-        "yield_group_day_rows": int(len(table_3_3)),
-        "animal_month_yield_rows": int(len(animal_month_yield)),
-        "yield_group_month_rows": int(len(table_3_4)),
-        "per_cow_rows": int(len(per_cow)),
-        **weights_summary,
-        "output_files": {
-            "table_3_1_yield_and_dim": str(path_3_1),
-            "table_3_2_dim_weights_merged": str(path_3_2) if path_3_2 else None,
-            "table_3_3_yield_group_day": str(path_3_3),
-            "table_3_4_yield_group_month": str(path_3_4),
-            "table_3_5_weight_group": str(path_3_5) if path_3_5 else None,
-            "per_cow_daily_yield_summary": str(path_per_cow),
-            "animal_month_yield": str(path_animal_month),
-            "cow_month_weight": str(path_cow_month_weight) if path_cow_month_weight else None,
-        },
-    }
-    path_summary = output_dir / "run_summary.json"
-    path_summary.write_text(json.dumps(run_summary, indent=2), encoding="utf-8")
-
-    return PipelineOutputs(
-        output_dir=output_dir,
-        yield_and_dim=path_3_1,
-        dim_weights_merged=path_3_2,
-        yield_group_day=path_3_3,
-        yield_group_month=path_3_4,
-        weight_group=path_3_5,
-        per_cow_daily_yield_summary=path_per_cow,
-        animal_month_yield=path_animal_month,
-        cow_month_weight=path_cow_month_weight,
-        run_summary=path_summary,
-    )
-
-
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="Create Chapter 3 herd-characteristics tables from Afimilk parquet files and optional PCDart weights CSV."
-    )
-    parser.add_argument("--afi-dir", required=True, type=Path, help="Directory containing Afimilk daily parquet files.")
-    parser.add_argument("--weights-csv", type=Path, default=None, help="Optional PCDart/body-weight CSV file.")
-    parser.add_argument("--output-dir", type=Path, default=Path("chapter3_outputs"), help="Output directory for CSV files.")
-    parser.add_argument("--start-date", default=None, help="Optional first observation date to keep, e.g. 2025-06-01.")
-    parser.add_argument("--confidence", type=float, default=0.80, help="Confidence level for milk-yield intervals. Default: 0.80.")
-    parser.add_argument(
-        "--weight-year",
-        type=int,
-        default=None,
-        help="Year to assign to weight CSV rows when the CSV has Month but no Date/Year column.",
-    )
-    parser.add_argument("--recursive", action="store_true", help="Read parquet files recursively under --afi-dir.")
-    parser.add_argument("--write-parquet", action="store_true", help="Also write parquet copies of each output table.")
-    return parser
-
-
-def main(argv: Optional[list[str]] = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
-
-    if not (0 < args.confidence < 1):
-        parser.error("--confidence must be between 0 and 1, e.g. 0.80")
-
-    try:
-        outputs = run_pipeline(
-            afi_dir=args.afi_dir,
-            weights_csv=args.weights_csv,
-            output_dir=args.output_dir,
-            start_date=args.start_date,
-            confidence_level=args.confidence,
-            weight_year=args.weight_year,
-            recursive=args.recursive,
-            write_parquet=args.write_parquet,
-        )
-    except Exception as exc:  # noqa: BLE001 - CLI should print a readable error.
-        print(f"ERROR: {exc}", file=sys.stderr)
-        return 1
-
-    print("Chapter 3 pipeline complete. Files written:")
-    for label, path in outputs.__dict__.items():
-        if label == "output_dir" or path is None:
-            continue
-        print(f"  - {label}: {path}")
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
-"),
-    output_dir: Path(""),
-    weights_csv: Optional[Path] = None,
     start_date: Optional[str] = None,
     confidence_level: float = 0.80,
     weight_year: Optional[int] = None,
@@ -1074,7 +903,7 @@ if __name__ == "__main__":
         write_csv(cow_month_weight_out, path_cow_month_weight)
         maybe_write_parquet(cow_month_weight_out, path_cow_month_weight, write_parquet)
 
-        table_3_5 = summarize_weight_group(cow_month_weight)
+        table_3_5 = summarize_weight_group(cow_month_weight, confidence_level=confidence_level)
         path_3_5 = output_dir / "table_3_5_weight_group.csv"
         write_csv(table_3_5, path_3_5)
         maybe_write_parquet(table_3_5, path_3_5, write_parquet)
@@ -1135,13 +964,13 @@ if __name__ == "__main__":
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Create Chapter 3 herd-characteristics tables from Afimilk parquet files and optional PCDart weights CSV."
+        description="Milk yield pipeline: milk yield, DIM and body-weight tables from Afimilk parquet files and an optional PCDart weights CSV (thesis Chapter 3)."
     )
     parser.add_argument("--afi-dir", required=True, type=Path, help="Directory containing Afimilk daily parquet files.")
     parser.add_argument("--weights-csv", type=Path, default=None, help="Optional PCDart/body-weight CSV file.")
     parser.add_argument("--output-dir", type=Path, default=Path("chapter3_outputs"), help="Output directory for CSV files.")
     parser.add_argument("--start-date", default=None, help="Optional first observation date to keep, e.g. 2025-06-01.")
-    parser.add_argument("--confidence", type=float, default=0.80, help="Confidence level for milk-yield intervals. Default: 0.80.")
+    parser.add_argument("--confidence", type=float, default=0.80, help="Confidence level for milk-yield and body-weight intervals. Default: 0.80.")
     parser.add_argument(
         "--weight-year",
         type=int,
@@ -1150,12 +979,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--recursive", action="store_true", help="Read parquet files recursively under --afi-dir.")
     parser.add_argument("--write-parquet", action="store_true", help="Also write parquet copies of each output table.")
+    parser.add_argument(
+        "--log-level",
+        default="INFO",
+        choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"],
+        help="Logging level. Default: INFO.",
+    )
     return parser
 
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    logging.basicConfig(
+        level=getattr(logging, args.log_level),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
 
     if not (0 < args.confidence < 1):
         parser.error("--confidence must be between 0 and 1, e.g. 0.80")
@@ -1171,15 +1011,15 @@ def main(argv: Optional[list[str]] = None) -> int:
             recursive=args.recursive,
             write_parquet=args.write_parquet,
         )
-    except Exception as exc:  # noqa: BLE001 - CLI should print a readable error.
-        print(f"ERROR: {exc}", file=sys.stderr)
+    except Exception as exc:  # noqa: BLE001 - CLI should log a readable error.
+        LOGGER.error("%s", exc)
         return 1
 
-    print("Chapter 3 pipeline complete. Files written:")
+    LOGGER.info("Milk yield pipeline complete. Files written:")
     for label, path in outputs.__dict__.items():
         if label == "output_dir" or path is None:
             continue
-        print(f"  - {label}: {path}")
+        LOGGER.info("  - %s: %s", label, path)
     return 0
 
 

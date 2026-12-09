@@ -3,12 +3,12 @@
 Run the full dairy processing workflow inside the container.
 
 Order:
-  1. Chapter 3 herd pipeline -> CSV outputs in /outputs/chapter3
-  2. Chapter 4 feed pipeline -> CSV outputs in /outputs/chapter4
+  1. Milk yield pipeline (milk_yield_pipeline.py)   -> CSV outputs in /outputs/chapter3
+  2. Feed intake pipeline (feed_intake_pipeline.py) -> CSV outputs in /outputs/chapter4
   3. Load all generated CSV outputs into PostgreSQL
 
 This file is intentionally thin. The chapter scripts do the calculations; this
-script only coordinates them so IT can run one container command.
+script only coordinates them so the whole workflow is one container command.
 
 Default container paths:
   Chapter 3 input:       /data/afi
@@ -68,8 +68,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
 
     # Script locations. These default to files copied into the same folder as run_all.py.
-    parser.add_argument("--chapter3-script", type=Path, default=APP_DIR / "chapter3_herd_pipeline.py")
-    parser.add_argument("--chapter4-script", type=Path, default=APP_DIR / "chapter4_feed_pipeline.py")
+    # --chapter3-script / --chapter4-script are the old names, kept so existing commands still work.
+    parser.add_argument(
+        "--milk-yield-script", "--chapter3-script",
+        dest="milk_yield_script", type=Path, default=APP_DIR / "milk_yield_pipeline.py",
+    )
+    parser.add_argument(
+        "--feed-intake-script", "--chapter4-script",
+        dest="feed_intake_script", type=Path, default=APP_DIR / "feed_intake_pipeline.py",
+    )
     parser.add_argument("--postgres-loader-script", type=Path, default=APP_DIR / "load_chapter_outputs_to_postgres.py")
 
     # Chapter 3 paths.
@@ -92,6 +99,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--nutrient-table", type=Path, default=env_path("CH4_NUTRIENT_TABLE", "/data/nutrient-table.csv"))
     parser.add_argument("--chapter4-output-dir", type=Path, default=env_path("CH4_OUTPUT_DIR", "/outputs/chapter4"))
     parser.add_argument("--ingredient-map", type=Path, default=env_path("CH4_INGREDIENT_MAP", "") if os.getenv("CH4_INGREDIENT_MAP") else None)
+    # Feed refusals: blank until the real file and column are known (see docs/status.md).
+    parser.add_argument("--refusals-path", type=Path, default=Path(os.environ["CH4_REFUSALS_PATH"]) if os.getenv("CH4_REFUSALS_PATH") else None)
+    parser.add_argument("--refusals-column", default=os.getenv("CH4_REFUSALS_COLUMN"))
     parser.add_argument("--chapter4-start-date", default=os.getenv("CH4_START_DATE"))
     parser.add_argument("--chapter4-end-date", default=os.getenv("CH4_END_DATE"))
     parser.add_argument("--group-by-pen", action="store_true", help="Pass --group-by-pen to Chapter 4.")
@@ -128,12 +138,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     if not args.skip_chapter3:
         cmd = [
             python,
-            str(args.chapter3_script),
+            str(args.milk_yield_script),
             "--afi-dir",
             str(args.afi_dir),
             "--output-dir",
             str(args.chapter3_output_dir),
-            "--confidence-level",
+            "--confidence",
             str(args.confidence_level),
         ]
         if not args.no_weights_csv:
@@ -149,7 +159,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     if not args.skip_chapter4:
         cmd = [
             python,
-            str(args.chapter4_script),
+            str(args.feed_intake_script),
             "--feed-intake-dir",
             str(args.feed_intake_dir),
             "--nutrient-table",
@@ -158,11 +168,17 @@ def main(argv: Optional[list[str]] = None) -> int:
             str(args.chapter4_output_dir),
         ]
         add_optional_arg(cmd, "--ingredient-map", args.ingredient_map)
+        add_optional_arg(cmd, "--refusals-path", args.refusals_path)
+        add_optional_arg(cmd, "--refusals-column", args.refusals_column)
         add_optional_arg(cmd, "--start-date", args.chapter4_start_date)
         add_optional_arg(cmd, "--end-date", args.chapter4_end_date)
         if args.group_by_pen:
             cmd.append("--group-by-pen")
         run_command(cmd, dry_run=args.dry_run)
+
+    if not args.skip_postgres and not os.getenv("POSTGRES_HOST"):
+        LOGGER.warning("POSTGRES_HOST is not set; skipping the PostgreSQL load. CSV outputs were still written.")
+        args.skip_postgres = True
 
     if not args.skip_postgres:
         cmd = [
@@ -189,4 +205,8 @@ def main(argv: Optional[list[str]] = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except subprocess.CalledProcessError as exc:
+        LOGGER.error("Step failed with exit code %s: %s", exc.returncode, " ".join(map(str, exc.cmd)))
+        raise SystemExit(exc.returncode or 1)
